@@ -29,6 +29,7 @@ ron = "0.8"
 ureq = { version = "2.10", features = ["json"] }
 url = "2"
 ring = "0.17"
+syn = { version = "2", features = ["full", "visit"] }
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
