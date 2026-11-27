@@ -1642,8 +1642,7 @@ fn install(
         }
         return Err(error);
     }
-    // The runtime loads Microsoft's D3D12 Agility files from D3D12\ next to its exe. Put them
-    // there now and check them, so the new build is playable as soon as it finishes.
+    // Run the lightweight checks against the newly built executable.
     if let Ok(exe) = project_exe(p) {
         let ws = workspace();
         let data = ws.join("data").join(slug(&p.repo));
@@ -2806,7 +2805,7 @@ fn play(
         j.stopped
     };
     if result.is_err() && !stopped {
-        report_known_problems(job, p);
+        report_known_problems(job, p, &exe);
     }
     result
 }
@@ -2814,7 +2813,7 @@ fn play(
 /// After the game stopped badly, names the known problems in its last output lines and
 /// keeps those lines for the next start, even across a launcher restart. Nothing is
 /// restarted: a fix that can be repaired runs before the next Play.
-fn report_known_problems(job: &Arc<Mutex<Job>>, p: &Project) {
+fn report_known_problems(job: &Arc<Mutex<Job>>, p: &Project, exe: &Path) {
     let mut j = job.lock().unwrap();
     let tail: Vec<String> = j.log.iter().rev().take(400).rev().cloned().collect();
     let data = workspace().join("data").join(slug(&p.repo));
@@ -2824,8 +2823,10 @@ fn report_known_problems(job: &Arc<Mutex<Job>>, p: &Project) {
         j.log
             .push(format!("Could not keep the last output: {error}"));
     }
-    for finding in diagnose::from_log(&tail) {
-        let action = if finding.fix.is_some() {
+    for finding in diagnose::findings_for_exe(&tail, exe) {
+        let action = if finding.heavy {
+            " Use Fix and verify to check the build."
+        } else if finding.fix.is_some() {
             " It is repaired automatically before the next Play."
         } else {
             ""

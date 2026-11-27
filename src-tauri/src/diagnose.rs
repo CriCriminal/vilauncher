@@ -140,8 +140,8 @@ fn agility_folder_ok(dir: &Path, agility: &Agility) -> bool {
 }
 
 /// The folder named `D3D12` under `dir` that the build left the Agility SDK in.
-fn find_agility_build(dir: &Path, depth: u32) -> Option<PathBuf> {
-    if dir.file_name().is_some_and(|name| name == "D3D12") && dir.join("D3D12Core.dll").is_file() {
+fn find_agility_build(dir: &Path, depth: u32, agility: &Agility) -> Option<PathBuf> {
+    if agility_folder_ok(dir, agility) {
         return Some(dir.to_path_buf());
     }
     if depth == 0 {
@@ -149,7 +149,7 @@ fn find_agility_build(dir: &Path, depth: u32) -> Option<PathBuf> {
     }
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-            if let Some(found) = find_agility_build(&entry.path(), depth - 1) {
+            if let Some(found) = find_agility_build(&entry.path(), depth - 1, agility) {
                 return Some(found);
             }
         }
@@ -157,28 +157,48 @@ fn find_agility_build(dir: &Path, depth: u32) -> Option<PathBuf> {
     None
 }
 
-/// Every 64-character hexadecimal string on `lines[start..start+window]`.
-fn hashes_near(lines: &[&str], start: usize, window: usize) -> Option<String> {
-    for line in lines.iter().skip(start).take(window) {
-        let bytes = line.as_bytes();
-        let mut run = 0;
-        for (at, byte) in bytes.iter().enumerate() {
-            if byte.is_ascii_hexdigit() {
-                run += 1;
-                if run == 64 {
-                    return Some(line[at + 1 - 64..=at].to_ascii_lowercase());
+/// Collect literal (DLL name, SHA-256) pairs from Rust build scripts. In particular,
+/// an optional download script may name the DLL beside a hash of the NuGet archive.
+fn agility_from_project(repo: &Path) -> Option<Agility> {
+    use syn::visit::Visit;
+    #[derive(Default)]
+    struct Pins {
+        files: std::collections::BTreeMap<String, String>,
+        conflict: bool,
+    }
+    impl<'ast> Visit<'ast> for Pins {
+        fn visit_expr_tuple(&mut self, tuple: &'ast syn::ExprTuple) {
+            fn literal(expr: &syn::Expr) -> Option<String> {
+                if let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) = expr
+                {
+                    Some(s.value())
+                } else {
+                    None
                 }
-            } else {
-                run = 0;
             }
+            if tuple.elems.len() == 2 {
+                if let (Some(file), Some(hash)) =
+                    (literal(&tuple.elems[0]), literal(&tuple.elems[1]))
+                {
+                    if let Some((name, _)) = AGILITY_PINNED
+                        .iter()
+                        .find(|(n, _)| file.eq_ignore_ascii_case(n))
+                    {
+                        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                            let hash = hash.to_ascii_lowercase();
+                            if let Some(old) = self.files.insert((*name).to_owned(), hash.clone()) {
+                                self.conflict |= old != hash;
+                            }
+                        }
+                    }
+                }
+            }
+            syn::visit::visit_expr_tuple(self, tuple);
         }
     }
-    None
-}
-
-/// The Agility files a project's own build script checks, by searching its text files
-/// for a file name followed by its SHA-256. Empty when it names none.
-fn agility_from_project(repo: &Path) -> Agility {
     fn walk(dir: &Path, depth: u32, left: &mut usize, files: &mut Vec<PathBuf>) {
         if *left == 0 || depth == 0 {
             return;
@@ -199,10 +219,7 @@ fn agility_from_project(repo: &Path) -> Agility {
                 ) {
                     walk(&path, depth - 1, left, files);
                 }
-            } else if matches!(
-                path.extension().and_then(|e| e.to_str()),
-                Some("rs" | "ps1" | "cmd" | "bat" | "toml" | "json" | "txt")
-            ) {
+            } else if name == "build.rs" && entry.file_type().is_ok_and(|kind| kind.is_file()) {
                 *left -= 1;
                 files.push(path);
             }
@@ -210,7 +227,7 @@ fn agility_from_project(repo: &Path) -> Agility {
     }
     let mut files = Vec::new();
     walk(repo, 5, &mut 400, &mut files);
-    let mut found = Vec::new();
+    let mut pins = Pins::default();
     for path in files {
         let Ok(meta) = std::fs::metadata(&path) else {
             continue;
@@ -221,18 +238,12 @@ fn agility_from_project(repo: &Path) -> Agility {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
-        let lines: Vec<&str> = text.lines().collect();
-        for (i, line) in lines.iter().enumerate() {
-            for name in ["D3D12Core.dll", "d3d12SDKLayers.dll"] {
-                if line.contains(name) && !found.iter().any(|(have, _)| have == name) {
-                    if let Some(sha) = hashes_near(&lines, i, 6) {
-                        found.push((name.to_string(), sha));
-                    }
-                }
-            }
+        if let Ok(script) = syn::parse_file(&text) {
+            pins.visit_file(&script);
         }
     }
-    found
+    (!pins.conflict && pins.files.contains_key("D3D12Core.dll"))
+        .then(|| pins.files.into_iter().collect())
 }
 
 /// Whether the program at `exe` exports the two symbols the D3D12 loader reads to find
@@ -257,16 +268,12 @@ pub(crate) fn exe_names_agility(exe: &Path) -> bool {
 
 /// The files to install: the project's own pinned set, else Microsoft's current one.
 pub(crate) fn agility_for(repo: &Path) -> Agility {
-    let pinned: Agility = AGILITY_PINNED
-        .iter()
-        .map(|(name, sha)| ((*name).to_string(), (*sha).to_string()))
-        .collect();
-    let own = agility_from_project(repo);
-    if own.iter().any(|(name, _)| name == "D3D12Core.dll") {
-        own
-    } else {
-        pinned
-    }
+    agility_from_project(repo).unwrap_or_else(|| {
+        AGILITY_PINNED
+            .iter()
+            .map(|(name, sha)| ((*name).to_string(), (*sha).to_string()))
+            .collect()
+    })
 }
 
 fn package_url(version: &str) -> String {
@@ -297,6 +304,17 @@ fn package_entry(package: &[u8], name: &str) -> Option<Vec<u8>> {
     let mut bytes = Vec::new();
     archive.by_name(&entry).ok()?.read_to_end(&mut bytes).ok()?;
     Some(bytes)
+}
+
+/// Verify the entire set before changing the cache or accepting this version.
+fn checked_package_entries(package: &[u8], agility: &Agility) -> Option<Vec<Vec<u8>>> {
+    agility
+        .iter()
+        .map(|(name, hash)| {
+            let bytes = package_entry(package, name)?;
+            (sha256(&bytes) == *hash).then_some(bytes)
+        })
+        .collect()
 }
 
 /// The cached package marker: the core hash it belongs to.
@@ -331,7 +349,7 @@ fn resolve_package(
     agility: &Agility,
     cache: &Path,
     log: &dyn Fn(String),
-) -> Result<(PathBuf, Agility), String> {
+) -> Result<PathBuf, String> {
     let core_sha = &agility
         .iter()
         .find(|(name, _)| name == "D3D12Core.dll")
@@ -341,16 +359,7 @@ fn resolve_package(
     if cached_core(cache).as_deref() == Some(core_sha.as_str()) && agility_folder_ok(&dir, agility)
     {
         log(format!("Using the checked copy in {}.", dir.display()));
-        let actual = agility
-            .iter()
-            .map(|(name, _)| {
-                (
-                    name.clone(),
-                    sha256_hex(&dir.join(name)).unwrap_or_default(),
-                )
-            })
-            .collect();
-        return Ok((dir, actual));
+        return Ok(dir);
     }
     let pinned = agility
         == &AGILITY_PINNED
@@ -384,38 +393,21 @@ fn resolve_package(
                 continue;
             }
         };
-        let Some(core) = package_entry(&package, "D3D12Core.dll") else {
+        let Some(entries) = checked_package_entries(&package, agility) else {
             continue;
         };
-        if sha256(&core) != *core_sha {
-            continue;
-        }
-        log(format!(
-            "Microsoft's {version} holds the project's D3D12Core.dll."
-        ));
-        let mut actual = Agility::new();
-        for (name, expected) in agility {
-            let Some(bytes) = package_entry(&package, name) else {
-                return Err(format!("Microsoft's {version} has no {name}."));
-            };
-            let got = sha256(&bytes);
-            if !expected.is_empty() && got != *expected {
-                log(format!(
-                    "Microsoft's {version} {name} is {got}, not {expected}."
-                ));
-            }
-            actual.push((name.clone(), got));
-            write_verified(&dir.join(name), &bytes, &sha256(&bytes), log)?;
+        for ((name, expected), bytes) in agility.iter().zip(entries) {
+            write_verified(&dir.join(name), &bytes, expected, log)?;
         }
         std::fs::write(
             cache.join("package.txt"),
             format!("{core_sha}\n{version}\n"),
         )
         .map_err(|error| format!("Could not record the package: {error}"))?;
-        if !agility_folder_ok(&dir, &actual) {
+        if !agility_folder_ok(&dir, agility) {
             return Err("The downloaded D3D12 Agility SDK files did not pass the check.".into());
         }
-        return Ok((dir, actual));
+        return Ok(dir);
     }
     Err(format!(
         "No Microsoft D3D12 Agility SDK package among the newest {tried} holds the project's files."
@@ -425,34 +417,20 @@ fn resolve_package(
 /// Finds a checked copy of the Agility files: in the build, in the cache, else from Microsoft.
 fn agility_source(
     exe: &Path,
-    repo: &Path,
+    agility: &Agility,
     cache: &Path,
     log: &dyn Fn(String),
-) -> Result<(PathBuf, Agility), String> {
-    let agility = agility_for(repo);
+) -> Result<PathBuf, String> {
     if let Some(dir) = exe.parent() {
-        log(format!(
-            "Looking for the build's D3D12 files under {}.",
-            dir.join("build").display()
-        ));
-        if let Some(found) = find_agility_build(&dir.join("build"), 6) {
-            if agility_folder_ok(&found, &agility) {
-                log(format!(
-                    "The build left checked files in {}.",
-                    found.display()
-                ));
-                return Ok((found, agility));
-            }
+        if let Some(found) = find_agility_build(&dir.join("build"), 6, agility) {
             log(format!(
-                "The build's {} are the wrong version; Microsoft's are used instead.",
+                "The build left checked files in {}.",
                 found.display()
             ));
-        } else {
-            log("The build did not leave any D3D12 files.".to_string());
+            return Ok(found);
         }
     }
-    let source = resolve_package(&agility, cache, log)?;
-    Ok((source.0, source.1))
+    resolve_package(agility, cache, log)
 }
 
 /// Copies the Agility files next to the exe, where they are missing or wrong, and checks them.
@@ -462,20 +440,20 @@ fn fix_agility(
     cache: &Path,
     log: &dyn Fn(String),
 ) -> Result<String, String> {
+    if !exe_names_agility(exe) {
+        return Err("The program does not name both Agility SDK exports.".into());
+    }
     let dir = exe.parent().ok_or("The game has no folder.")?;
     let agility = agility_for(repo);
     let dest = dir.join("D3D12");
     if agility_ok(dir, &agility) {
         log(format!(
-            "{} already holds both files at the expected version.",
+            "{} already holds the expected files.",
             dest.display()
         ));
-        return Ok(format!(
-            "The D3D12 Agility SDK files were already in place.{}",
-            agility_unused_note(exe)
-        ));
+        return Ok("The D3D12 Agility SDK files were already in place.".into());
     }
-    let (source, agility) = agility_source(exe, repo, cache, log)?;
+    let source = agility_source(exe, &agility, cache, log)?;
     std::fs::create_dir_all(&dest)
         .map_err(|error| format!("Could not create {}: {error}", dest.display()))?;
     let mut copied = Vec::new();
@@ -501,23 +479,13 @@ fn fix_agility(
         return Err("The copied D3D12 Agility SDK files did not pass the check.".into());
     }
     log(format!(
-        "{} holds both files and both hashes match.",
+        "{} holds the expected files and all hashes match.",
         dest.display()
     ));
     Ok(format!(
-        "Copied {} and checked them.{}",
-        copied.join(", "),
-        agility_unused_note(exe)
+        "Copied {} and verified their hashes.",
+        copied.join(", ")
     ))
-}
-
-/// A sentence for the fix's result when the program will not use the copied files.
-fn agility_unused_note(exe: &Path) -> &'static str {
-    if exe_names_agility(exe) {
-        ""
-    } else {
-        " The program does not export D3D12SDKVersion and D3D12SDKPath, so it will not use these files; its build must add them."
-    }
 }
 
 /// Whether a small file can be written, read back and removed in `dir`.
@@ -652,7 +620,6 @@ fn repo_switches(repo: &Path) -> Vec<RepoSwitch> {
 /// Problems to fix before the game starts.
 pub(crate) fn preflight(check: &Check) -> Vec<Finding> {
     let mut found = Vec::new();
-    let agility = agility_for(check.repo_dir);
     if !check.installed {
         found.push(Finding {
             title: "The build is missing or its program was deleted.".to_string(),
@@ -663,7 +630,13 @@ pub(crate) fn preflight(check: &Check) -> Vec<Finding> {
             heavy: true,
             data: None,
         });
-    } else if !agility_ok(check.exe.parent().unwrap_or(Path::new(".")), &agility) {
+    } else if agility_from_project(check.repo_dir).is_some_and(|pins| {
+        check
+            .exe
+            .parent()
+            .is_some_and(|dir| !agility_ok(dir, &pins))
+    }) && exe_names_agility(check.exe)
+    {
         found.push(Finding {
             title: "The D3D12 Agility SDK files are missing or not the expected version.".to_string(),
             detail: "The game needs them in D3D12\\ next to its exe, or device creation fails with 0x887E0003. Fix and verify finds the project's version, installs it and checks every hash.".to_string(),
@@ -770,22 +743,10 @@ pub(crate) fn preflight(check: &Check) -> Vec<Finding> {
             });
         }
     }
-    let log_findings = from_log(check.last_log);
-    // The files can be in place and still unused: a program that does not export the
-    // Agility symbols never looks in D3D12\. Say so rather than suggesting a file copy.
-    if check.installed
-        && log_findings.iter().any(|f| f.fix == Some(FIX_AGILITY))
-        && !exe_names_agility(check.exe)
-    {
-        found.push(Finding {
-            title: "The game's program does not load the D3D12 Agility SDK.".to_string(),
-            detail: "The program does not export D3D12SDKVersion and D3D12SDKPath, so the D3D12\\ folder beside it is ignored. Build downloads the project's newest version and checks again; if it still does not export both, its maker has to add them.".to_string(),
-            fix: Some(FIX_BUILD),
-            heavy: true,
-            data: None,
-        });
-    }
-    for finding in log_findings {
+    for finding in findings_for_exe(check.last_log, check.exe) {
+        if !check.installed && matches!(finding.fix, Some(FIX_BUILD | FIX_AGILITY)) {
+            continue;
+        }
         if finding.fix == Some(FIX_DRIVER_PAGE) && check.gpu.is_none() {
             continue;
         }
@@ -798,6 +759,21 @@ pub(crate) fn preflight(check: &Check) -> Vec<Finding> {
         }
     }
     found
+}
+
+/// A crash is evidence even without project pins. A file repair is appropriate
+/// only for a program that can select a local SDK through its exports.
+pub(crate) fn findings_for_exe(lines: &[String], exe: &Path) -> Vec<Finding> {
+    let mut findings = from_log(lines);
+    if let Some(finding) = findings.iter_mut().find(|f| f.fix == Some(FIX_AGILITY)) {
+        if !exe_names_agility(exe) {
+            finding.title = "The game reported a D3D12 runtime error.".into();
+            finding.detail = "The program does not name both Agility SDK exports. Check the project's build and runtime requirements before changing DLLs.".into();
+            finding.fix = Some(FIX_BUILD);
+            finding.heavy = true;
+        }
+    }
+    findings
 }
 
 /// Problems the game's own output shows, read after it stopped.
@@ -918,25 +894,43 @@ mod tests {
         root
     }
 
-    #[test]
-    fn agility_files_left_under_build_are_fixed_and_checked() {
-        let root = temp("build");
-        let exe = root.join("diag").join("victory.exe");
-        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, b"exe").unwrap();
-        // Not the real Microsoft files, so the build's copy must not be used as-is.
-        let source = root
-            .join("diag")
-            .join("build")
-            .join("victory-1")
-            .join("out")
-            .join("D3D12");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("D3D12Core.dll"), b"core").unwrap();
-        std::fs::write(source.join("d3d12SDKLayers.dll"), b"layers").unwrap();
+    const EXPORTS: &[u8] = b"MZ....D3D12SDKVersion\0....D3D12SDKPath\0";
 
+    fn build_script(repo: &Path) {
+        std::fs::write(
+            repo.join("build.rs"),
+            format!(
+                r#"
+            const FILES: &[(&str, &str)] = &[
+                ("d3d12core.DLL",
+                 "{}"),
+                ("d3d12SDKLayers.dll", "{}"),
+            ];
+        "#,
+                sha256(b"core").to_uppercase(),
+                sha256(b"layers")
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn optional_runtime_and_required_runtime_take_different_repair_paths() {
+        let root = temp("runtime-policy");
+        let exe = root.join("victory.exe");
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).unwrap();
+        // VIctory-NVIDIA v2026.11.27.5 exports both names even in inbox mode.
+        std::fs::write(&exe, EXPORTS).unwrap();
+        std::fs::write(
+            repo.join("get-d3d12.ps1"),
+            format!(
+                "# D3D12Core.dll\n$package = '{}'\n$core = '{}'\n",
+                sha256(b"archive"),
+                sha256(b"core")
+            ),
+        )
+        .unwrap();
         let check = Check {
             exe: &exe,
             game_dir: &root,
@@ -952,33 +946,91 @@ mod tests {
             free_bytes: None,
             gpu: None,
         };
-        assert_eq!(preflight(&check).len(), 1);
+        assert!(agility_from_project(&repo).is_none());
+        assert!(preflight(&check).is_empty());
+        let crash = vec!["Error: 0x887E0003".to_owned()];
+        let crashed = Check {
+            last_log: &crash,
+            ..check
+        };
+        assert_eq!(preflight(&crashed)[0].fix, Some(FIX_AGILITY));
+        assert!(!root.join("D3D12").exists());
+
+        build_script(&repo);
         assert_eq!(preflight(&check)[0].fix, Some(FIX_AGILITY));
-        // The build's files are not the real Microsoft ones, so the fix falls back
-        // to Microsoft's package (this needs the network).
-        if let Err(error) = fix(FIX_AGILITY, &exe, &repo, &root.join("cache")) {
-            eprintln!("network fix skipped: {error}");
-        }
-        assert!(agility_ok(exe.parent().unwrap(), &agility_for(&repo)));
+        let source = root.join("build/victory/out/D3D12");
+        let dest = root.join("D3D12");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&dest).unwrap();
+        std::fs::write(dest.join("D3D12Core.dll"), b"damaged").unwrap();
+        assert_eq!(preflight(&check)[0].fix, Some(FIX_AGILITY));
+        std::fs::write(source.join("D3D12Core.dll"), b"core").unwrap();
+        std::fs::write(source.join("d3d12SDKLayers.dll"), b"layers").unwrap();
+        fix(FIX_AGILITY, &exe, &repo, check.cache).unwrap();
+        assert!(preflight(&check).is_empty());
+        assert_eq!(std::fs::read(dest.join("D3D12Core.dll")).unwrap(), b"core");
+        assert_eq!(
+            std::fs::read(dest.join("d3d12SDKLayers.dll")).unwrap(),
+            b"layers"
+        );
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn a_project_naming_its_package_is_read() {
-        let root = temp("project");
+    fn unrelated_or_ambiguous_hashes_are_not_project_pins() {
+        let root = temp("ambiguous-pins");
+        let hash = sha256(b"core");
         std::fs::write(
             root.join("build.rs"),
-            r#"
-            ("D3D12Core.dll", "70a6d47d335b4a15180544c01a35b84474522a369dc582d85fe057313a3aeaa0"),
-            ("d3d12SDKLayers.dll", "3140822f550003d322b0a0681e0c40af7364c561296a1d7eeb96b3258c9cd32d"),
-            "#,
+            format!(
+                r#"
+            // ("D3D12Core.dll", "{hash}")
+            const DLL: &str = "D3D12Core.dll";
+            const ARCHIVE: &str = "{hash}";
+            const OTHER: (&str, &str) = ("D3D12Core.dll", "{hash}0");
+        "#
+            ),
         )
         .unwrap();
-        let agility = agility_for(&root);
-        assert_eq!(agility.len(), 2);
-        assert_eq!(agility[0].1, AGILITY_PINNED[0].1);
-        assert_eq!(agility[1].1, AGILITY_PINNED[1].1);
+        assert!(agility_from_project(&root).is_none());
+        build_script(&root);
+        let pins = agility_from_project(&root).unwrap();
+        assert_eq!(pins[0], ("D3D12Core.dll".into(), hash));
+        let nested = root.join("another-crate");
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(
+            nested.join("build.rs"),
+            format!(
+                r#"const DLL: (&str, &str) = ("D3D12Core.dll", "{}");"#,
+                sha256(b"other")
+            ),
+        )
+        .unwrap();
+        assert!(agility_from_project(&root).is_none());
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_matching_core_does_not_authorize_a_different_layers_dll() {
+        use std::io::Write;
+        let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, bytes) in [
+            ("D3D12Core.dll", b"core".as_slice()),
+            ("d3d12SDKLayers.dll", b"wrong"),
+        ] {
+            archive
+                .start_file(
+                    format!("build/native/bin/x64/{name}"),
+                    zip::write::SimpleFileOptions::default(),
+                )
+                .unwrap();
+            archive.write_all(bytes).unwrap();
+        }
+        let package = archive.finish().unwrap().into_inner();
+        let mut pins = vec![("D3D12Core.dll".into(), sha256(b"core"))];
+        assert!(checked_package_entries(&package, &pins).is_some());
+        pins.push(("d3d12SDKLayers.dll".into(), sha256(b"layers")));
+        assert!(checked_package_entries(&package, &pins).is_none());
     }
 
     #[test]
@@ -1263,15 +1315,7 @@ mod tests {
         std::fs::create_dir_all(&repo).unwrap();
         // The project names its own files and hashes, so no Microsoft download is needed.
         let (core, layers) = (b"core".as_slice(), b"layers".as_slice());
-        std::fs::write(
-            repo.join("build.txt"),
-            format!(
-                "D3D12Core.dll\n{}\nd3d12SDKLayers.dll\n{}\n",
-                sha256(core),
-                sha256(layers)
-            ),
-        )
-        .unwrap();
+        build_script(&repo);
         let dest = root.join("D3D12");
         std::fs::create_dir_all(&dest).unwrap();
         std::fs::write(dest.join("D3D12Core.dll"), core).unwrap();
@@ -1293,11 +1337,10 @@ mod tests {
             gpu: None,
         };
         let found = preflight(&check);
-        // The files pass, so the only Agility finding is the one from the log, and the
-        // build finding explains why the files alone cannot fix it.
-        assert!(found.iter().any(|f| f.fix == Some(FIX_BUILD)
-            && f.title.contains("does not load the D3D12 Agility SDK")));
-        assert!(!preflight(&check).iter().any(|f| f.title.contains("missing or not the expected")));
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].fix, Some(FIX_BUILD));
+        assert!(found[0].heavy);
+        assert!(fix(FIX_AGILITY, &exe, &repo, check.cache).is_err());
         std::fs::remove_dir_all(root).unwrap();
     }
 }
